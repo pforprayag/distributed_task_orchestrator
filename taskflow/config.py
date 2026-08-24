@@ -29,12 +29,15 @@ class Settings(BaseSettings):
     REDIS_TASK_STREAM: str = "taskflow:stream:tasks"
     REDIS_WORKER_GROUP: str = "taskflow_worker_group"
     REDIS_DEAD_LETTER_STREAM: str = "taskflow:stream:dlq"
+    REDIS_STREAM_TASKS_KEY: str = "taskflow:stream:tasks"
+    REDIS_STREAM_DLQ_KEY: str = "taskflow:stream:dlq"
 
     # Scheduler Settings
     SCHEDULER_LOOP_INTERVAL_SECONDS: float = 1.0
     SCHEDULER_ORPHAN_SWEEPER_INTERVAL_SECONDS: float = 15.0
     SCHEDULER_HEARTBEAT_TIMEOUT_SECONDS: float = 10.0
     SCHEDULER_LEADER_LOCK_TTL_SECONDS: float = 10.0
+    SCHEDULER_LEADER_LOCK_NAME: str = "taskflow:leader:lock"
 
     # Worker Settings
     WORKER_CONCURRENCY: int = 4
