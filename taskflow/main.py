@@ -1,17 +1,25 @@
 """TaskFlow FastAPI Application Entrypoint."""
 
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request, status
+from fastapi import FastAPI, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from taskflow.api.v1.router import api_v1_router
+from taskflow.api.v1.websockets import ws_router
 from taskflow.config import get_settings
 from taskflow.core.exceptions import (
     CycleDetectedError,
     DAGValidationError,
     DanglingReferenceError,
     InvalidStateTransitionError
+)
+from taskflow.database.connection import Base, engine
+import taskflow.database.models  # Ensure models are loaded
+from taskflow.observability.logging import setup_logging
+from taskflow.observability.metrics import (
+    CONTENT_TYPE_LATEST,
+    generate_metrics_response
 )
 
 settings = get_settings()
@@ -20,9 +28,19 @@ settings = get_settings()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application startup and shutdown hooks."""
-    # Startup: (e.g. init pools, check db readiness)
+    # Setup structured JSON logging
+    setup_logging(log_level="DEBUG" if settings.DEBUG else "INFO")
+
+    # Auto-create tables in development mode if not existing
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+    except Exception as e:
+        print(f"[Lifespan] DB auto-initialization notice: {e}")
+
     yield
-    # Shutdown: (e.g. close pools)
+    # Clean shutdown
+    await engine.dispose()
 
 
 def create_app() -> FastAPI:
@@ -75,8 +93,17 @@ def create_app() -> FastAPI:
             content={"error_type": "InvalidStateTransitionError", "detail": str(exc)}
         )
 
-    # Mount API Router
+    # Mount API Routers
     app.include_router(api_v1_router, prefix=settings.API_V1_PREFIX)
+    app.include_router(ws_router)
+
+    # Prometheus Metrics Scrape Endpoint
+    @app.get("/metrics", tags=["Observability"], summary="Prometheus Metrics Scrape Endpoint")
+    async def metrics():
+        return Response(
+            content=generate_metrics_response(),
+            media_type=CONTENT_TYPE_LATEST
+        )
 
     # Root endpoint
     @app.get("/", tags=["General"])
@@ -86,7 +113,8 @@ def create_app() -> FastAPI:
             "version": "0.1.0",
             "environment": settings.APP_ENV,
             "docs": "/docs",
-            "api_v1": settings.API_V1_PREFIX
+            "api_v1": settings.API_V1_PREFIX,
+            "metrics": "/metrics"
         }
 
     # Alias /healthz
