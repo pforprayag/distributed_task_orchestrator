@@ -1,10 +1,12 @@
-"""DAG Run endpoints for triggering, querying, cancelling, and monitoring workflow executions."""
+"""DAG Run endpoints for triggering, querying, cancelling, subtree clearing, and backfilling."""
 
 import uuid
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from collections import deque
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Set
 from uuid import UUID
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,6 +24,13 @@ router = APIRouter(tags=["DAG Runs"])
 broadcaster = EventBroadcaster()
 
 
+class BackfillRequest(BaseModel):
+    start_date: date = Field(..., description="Start date for backfill (YYYY-MM-DD)")
+    end_date: date = Field(..., description="End date for backfill (YYYY-MM-DD)")
+    step_days: int = Field(default=1, ge=1, le=30, description="Step days between consecutive runs")
+    parameters: Dict[str, Any] = Field(default_factory=dict)
+
+
 @router.post(
     "/dags/{dag_id}/trigger",
     response_model=DAGRunResponse,
@@ -37,7 +46,6 @@ async def trigger_dag_run(
     Triggers a new execution run of a DAG.
     Initializes all task nodes in BLOCKED status for the scheduler to evaluate.
     """
-    # 1. Fetch DAG definition
     stmt = select(DAGModel).where(DAGModel.id == dag_id)
     res = await db.execute(stmt)
     dag_obj = res.scalar_one_or_none()
@@ -54,7 +62,6 @@ async def trigger_dag_run(
             detail=f"DAG '{dag_id}' is paused. Unpause before triggering."
         )
 
-    # 2. Create DAG Run record
     run_id = uuid.uuid4()
     dag_run = DAGRunModel(
         id=run_id,
@@ -65,7 +72,6 @@ async def trigger_dag_run(
     )
     db.add(dag_run)
 
-    # 3. Initialize all Task Instances
     nodes = dag_obj.dag_structure.get("nodes", {})
     for task_id, node_def in nodes.items():
         ti = TaskInstanceModel(
@@ -84,11 +90,157 @@ async def trigger_dag_run(
     await db.flush()
     await db.refresh(dag_run)
 
-    # Broadcast trigger event
     try:
         await broadcaster.publish_run_state(
             run_id=str(dag_run.id),
             status=DAGRunStatus.PENDING.value
+        )
+    except Exception:
+        pass
+
+    return dag_run
+
+
+@router.post(
+    "/dags/{dag_id}/backfill",
+    response_model=List[DAGRunResponse],
+    status_code=status.HTTP_201_CREATED,
+    summary="Trigger historical date range backfill execution runs"
+)
+async def backfill_dag_runs(
+    dag_id: str,
+    payload: BackfillRequest,
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Triggers historical execution runs across a date range for backfilling.
+    """
+    stmt = select(DAGModel).where(DAGModel.id == dag_id)
+    res = await db.execute(stmt)
+    dag_obj = res.scalar_one_or_none()
+
+    if not dag_obj:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"DAG '{dag_id}' not found.")
+
+    if payload.end_date < payload.start_date:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="end_date cannot be earlier than start_date.")
+
+    created_runs: List[DAGRunModel] = []
+    curr_date = payload.start_date
+    delta = timedelta(days=payload.step_days)
+
+    nodes = dag_obj.dag_structure.get("nodes", {})
+
+    while curr_date <= payload.end_date:
+        run_id = uuid.uuid4()
+        exec_dt = datetime(curr_date.year, curr_date.month, curr_date.day, tzinfo=timezone.utc)
+        run_params = {**payload.parameters, "backfill_date": curr_date.isoformat()}
+
+        dag_run = DAGRunModel(
+            id=run_id,
+            dag_id=dag_id,
+            run_type=RunType.BACKFILL,
+            status=DAGRunStatus.PENDING,
+            execution_date=exec_dt,
+            parameters=run_params
+        )
+        db.add(dag_run)
+
+        for task_id, node_def in nodes.items():
+            ti = TaskInstanceModel(
+                dag_run_id=run_id,
+                dag_id=dag_id,
+                task_id=task_id,
+                operator_type=node_def.get("operator_type", "PythonOperator"),
+                status=TaskStatus.BLOCKED,
+                max_retries=node_def.get("max_retries", 3),
+                retry_delay_seconds=node_def.get("retry_delay_seconds", 30),
+                timeout_seconds=node_def.get("timeout_seconds", 300),
+                input_payload=node_def.get("input_payload") or node_def
+            )
+            db.add(ti)
+
+        created_runs.append(dag_run)
+        curr_date += delta
+
+    await db.flush()
+    for run in created_runs:
+        await db.refresh(run)
+
+    return created_runs
+
+
+@router.post(
+    "/dag-runs/{run_id}/tasks/{task_id}/clear",
+    response_model=DAGRunResponse,
+    summary="Clear a failed task and all downstream child tasks to re-run"
+)
+async def clear_task_subtree(
+    run_id: UUID,
+    task_id: str,
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Clears the specified task and its entire downstream subtree back to BLOCKED status,
+    resetting the DAG run back to RUNNING for partial re-execution.
+    """
+    stmt = select(DAGRunModel).where(DAGRunModel.id == run_id).with_for_update()
+    res = await db.execute(stmt)
+    dag_run = res.scalar_one_or_none()
+
+    if not dag_run:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"DAG run '{run_id}' not found.")
+
+    dag_stmt = select(DAGModel).where(DAGModel.id == dag_run.dag_id)
+    dag_res = await db.execute(dag_stmt)
+    dag_obj = dag_res.scalar_one_or_none()
+
+    if not dag_obj:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"DAG definition '{dag_run.dag_id}' not found.")
+
+    # Calculate downstream tasks using BFS on edges
+    edges = dag_obj.dag_structure.get("edges", {})
+    downstream_to_clear: Set[str] = {task_id}
+    queue: deque = deque([task_id])
+
+    while queue:
+        curr = queue.popleft()
+        for child in edges.get(curr, []):
+            if child not in downstream_to_clear:
+                downstream_to_clear.add(child)
+                queue.append(child)
+
+    # Reset task instances in DB
+    ti_stmt = select(TaskInstanceModel).where(TaskInstanceModel.dag_run_id == run_id).with_for_update()
+    ti_res = await db.execute(ti_stmt)
+    all_tis = ti_res.scalars().all()
+
+    target_found = False
+    for ti in all_tis:
+        if ti.task_id in downstream_to_clear:
+            if ti.task_id == task_id:
+                target_found = True
+            ti.status = TaskStatus.BLOCKED
+            ti.error_message = None
+            ti.started_at = None
+            ti.finished_at = None
+            ti.output_payload = None
+
+    if not target_found:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Task '{task_id}' not found in DAG run.")
+
+    # Reset DAG run to RUNNING
+    dag_run.status = DAGRunStatus.RUNNING
+    dag_run.error_message = None
+    dag_run.finished_at = None
+
+    await db.flush()
+    await db.refresh(dag_run)
+
+    try:
+        await broadcaster.publish_run_state(
+            run_id=str(dag_run.id),
+            status=DAGRunStatus.RUNNING.value
         )
     except Exception:
         pass
@@ -105,18 +257,12 @@ async def get_dag_run(
     run_id: UUID,
     db: AsyncSession = Depends(get_db)
 ):
-    """
-    Retrieves the status, start/finish timestamps, and execution details of a specific DAG run.
-    """
     stmt = select(DAGRunModel).where(DAGRunModel.id == run_id)
     res = await db.execute(stmt)
     dag_run = res.scalar_one_or_none()
 
     if not dag_run:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"DAG run with id '{run_id}' not found."
-        )
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"DAG run with id '{run_id}' not found.")
 
     return dag_run
 
@@ -130,18 +276,12 @@ async def cancel_dag_run(
     run_id: UUID,
     db: AsyncSession = Depends(get_db)
 ):
-    """
-    Cancels an active or pending DAG run and transitions all non-finished task instances to CANCELLED.
-    """
     stmt = select(DAGRunModel).where(DAGRunModel.id == run_id).with_for_update()
     res = await db.execute(stmt)
     dag_run = res.scalar_one_or_none()
 
     if not dag_run:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"DAG run with id '{run_id}' not found."
-        )
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"DAG run with id '{run_id}' not found.")
 
     if dag_run.status in (DAGRunStatus.COMPLETED, DAGRunStatus.FAILED, DAGRunStatus.CANCELLED):
         return dag_run
@@ -151,7 +291,6 @@ async def cancel_dag_run(
     dag_run.finished_at = now
     dag_run.error_message = "Workflow was manually cancelled."
 
-    # Cancel all non-terminal task instances
     task_stmt = select(TaskInstanceModel).where(TaskInstanceModel.dag_run_id == run_id).with_for_update()
     task_res = await db.execute(task_stmt)
     tasks = task_res.scalars().all()
@@ -172,7 +311,6 @@ async def cancel_dag_run(
     await db.flush()
     await db.refresh(dag_run)
 
-    # Broadcast run cancellation
     try:
         await broadcaster.publish_run_state(
             run_id=str(dag_run.id),
@@ -194,9 +332,6 @@ async def list_dag_run_tasks(
     run_id: UUID,
     db: AsyncSession = Depends(get_db)
 ):
-    """
-    Lists all task instances associated with a DAG run and their current execution statuses.
-    """
     stmt = select(TaskInstanceModel).where(TaskInstanceModel.dag_run_id == run_id).order_by(TaskInstanceModel.created_at.asc())
     res = await db.execute(stmt)
     tasks = res.scalars().all()

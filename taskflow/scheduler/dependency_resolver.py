@@ -10,6 +10,7 @@ from taskflow.broker.redis_pubsub import EventBroadcaster
 from taskflow.broker.stream_producer import TaskStreamProducer
 from taskflow.core.dag_parser import get_upstream_dependencies
 from taskflow.core.state_machine import DAGRunStatus, TaskStatus
+from taskflow.core.xcom import render_template_payload, resolve_upstream_outputs
 from taskflow.database.connection import AsyncSessionLocal
 from taskflow.database.models import DAGModel, DAGRunModel, TaskInstanceModel
 
@@ -98,7 +99,7 @@ class DependencyResolver:
                             )
                         # Check if all parents succeeded
                         elif all(s == TaskStatus.SUCCESS for s in upstream_statuses) and len(upstream_statuses) == len(upstream_task_ids):
-                            await self._enqueue_task(task, dag_run, session)
+                            await self._enqueue_task(task, dag_run, session, upstream_tasks=upstream_tasks)
 
                 # B. Handle RETRYING tasks with exponential backoff
                 elif task.status == TaskStatus.RETRYING:
@@ -111,7 +112,9 @@ class DependencyResolver:
 
                     elapsed_seconds = (now - base_time).total_seconds()
                     if elapsed_seconds >= delay_seconds:
-                        await self._enqueue_task(task, dag_run, session)
+                        upstream_task_ids = upstream_map.get(task.task_id, set())
+                        upstream_tasks = [tasks_by_id.get(p_id) for p_id in upstream_task_ids]
+                        await self._enqueue_task(task, dag_run, session, upstream_tasks=upstream_tasks)
 
             # 4. Evaluate overall DAG Run completion / failure
             all_statuses = [t.status for t in task_instances]
@@ -150,11 +153,16 @@ class DependencyResolver:
         self,
         task: TaskInstanceModel,
         dag_run: DAGRunModel,
-        session: AsyncSession
+        session: AsyncSession,
+        upstream_tasks: Optional[List[TaskInstanceModel]] = None
     ):
         """Dispatches ready task to Redis Streams and updates DB status to QUEUED."""
         task.status = TaskStatus.PENDING
         await session.flush()
+
+        # Resolve XCom upstream outputs and render templates
+        upstream_outputs = resolve_upstream_outputs(upstream_tasks or [])
+        final_payload = render_template_payload(task.input_payload or {}, upstream_outputs)
 
         # Publish to Redis Stream
         await self.producer.publish_task(
@@ -166,7 +174,7 @@ class DependencyResolver:
             try_number=task.try_number,
             max_retries=task.max_retries,
             timeout_seconds=task.timeout_seconds,
-            input_payload=task.input_payload
+            input_payload=final_payload
         )
 
         task.status = TaskStatus.QUEUED

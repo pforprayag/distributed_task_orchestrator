@@ -42,3 +42,6 @@ python_files = ["test_*.py"]
 
 [tool.setuptools.packages.find]
 include = ["taskflow*"]
+
+[project.scripts]
+taskflow = "taskflow.cli:main"
