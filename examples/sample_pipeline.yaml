@@ -1,0 +1,35 @@
+id: sample_etl_pipeline
+name: Sample ETL Data Pipeline
+description: Extract, Transform, and Load sample batch workflow
+schedule_interval: "*/15 * * * *"
+concurrency_limit: 5
+
+dag_structure:
+  nodes:
+    extract:
+      operator_type: PythonOperator
+      script: |
+        output['raw_count'] = 1000
+        output['source'] = 'postgres_db'
+      max_retries: 3
+      retry_delay_seconds: 10
+
+    transform:
+      operator_type: PythonOperator
+      script: |
+        raw = context['input_payload'].get('_upstream_outputs', {}).get('extract', {}).get('raw_count', 0)
+        output['clean_count'] = raw - 5
+      max_retries: 3
+      retry_delay_seconds: 10
+
+    load:
+      operator_type: BashOperator
+      command: "echo 'Data pipeline complete! Clean records loaded.'"
+      max_retries: 2
+      retry_delay_seconds: 5
+
+  edges:
+    extract:
+      - transform
+    transform:
+      - load
