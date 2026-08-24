@@ -14,6 +14,7 @@ from taskflow.broker.redis_pubsub import EventBroadcaster
 from taskflow.broker.stream_consumer import TaskStreamConsumer
 from taskflow.broker.stream_producer import TaskStreamProducer
 from taskflow.config import get_settings
+from taskflow.core.hooks import execute_lifecycle_hook
 from taskflow.core.state_machine import TaskStatus
 from taskflow.database.connection import AsyncSessionLocal
 from taskflow.database.models import TaskInstanceModel
@@ -146,6 +147,13 @@ class WorkerRunner:
                     status=TaskStatus.SUCCESS.value,
                     duration_ms=duration_ms
                 )
+                # Dispatch on_success_callback if configured
+                success_hook = input_payload.get("on_success_callback")
+                if success_hook:
+                    asyncio.create_task(execute_lifecycle_hook("on_success", success_hook, {
+                        "task_id": task_id, "dag_id": dag_id, "dag_run_id": dag_run_id,
+                        "try_number": try_number, "output": output
+                    }))
 
             except Exception as e:
                 finished_at = datetime.now(timezone.utc)
@@ -154,6 +162,13 @@ class WorkerRunner:
                 # Decide if RETRYING or FAILED
                 if try_number < max_retries:
                     new_status = TaskStatus.RETRYING
+                    # Dispatch on_retry_callback if configured
+                    retry_hook = input_payload.get("on_retry_callback")
+                    if retry_hook:
+                        asyncio.create_task(execute_lifecycle_hook("on_retry", retry_hook, {
+                            "task_id": task_id, "dag_id": dag_id, "dag_run_id": dag_run_id,
+                            "try_number": try_number, "error_message": err_msg
+                        }))
                 else:
                     new_status = TaskStatus.FAILED
                     # Send to Dead Letter Queue
@@ -170,6 +185,13 @@ class WorkerRunner:
                         )
                     except Exception:
                         pass
+                    # Dispatch on_failure_callback if configured
+                    fail_hook = input_payload.get("on_failure_callback")
+                    if fail_hook:
+                        asyncio.create_task(execute_lifecycle_hook("on_failure", fail_hook, {
+                            "task_id": task_id, "dag_id": dag_id, "dag_run_id": dag_run_id,
+                            "try_number": try_number, "error_message": err_msg
+                        }))
 
                 await self._update_task_state(
                     task_instance_id=task_instance_id,

@@ -10,16 +10,6 @@ from taskflow.core.exceptions import OperatorExecutionError
 from taskflow.database.connection import AsyncSessionLocal
 from taskflow.database.models import TaskExecutionLogModel
 from taskflow.worker.operators.base import BaseOperator
-from taskflow.worker.operators.bash_operator import BashOperator
-from taskflow.worker.operators.http_operator import HttpOperator
-from taskflow.worker.operators.python_operator import PythonOperator
-
-
-OPERATOR_MAP = {
-    "PythonOperator": PythonOperator,
-    "BashOperator": BashOperator,
-    "HttpOperator": HttpOperator,
-}
 
 
 class TaskExecutor:
@@ -42,7 +32,9 @@ class TaskExecutor:
         log_callback
     ) -> BaseOperator:
         """Resolves and instantiates the matching operator."""
-        operator_cls = OPERATOR_MAP.get(operator_type)
+        from taskflow.plugins.registry import plugin_registry
+
+        operator_cls = plugin_registry.get_operator(operator_type)
         if not operator_cls:
             raise OperatorExecutionError(f"Unknown operator type: '{operator_type}'.")
 
