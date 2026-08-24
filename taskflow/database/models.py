@@ -149,7 +149,7 @@ class TaskExecutionLogModel(Base):
     """4. Task Execution Logs"""
     __tablename__ = "task_execution_logs"
 
-    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    id = Column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
     task_instance_id = Column(GUID(), ForeignKey("task_instances.id", ondelete="CASCADE"), nullable=False)
     attempt = Column(Integer, nullable=False)
     log_level = Column(String(20), default="INFO", nullable=False)
