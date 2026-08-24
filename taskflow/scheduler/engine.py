@@ -13,6 +13,7 @@ from taskflow.config import get_settings
 from taskflow.core.state_machine import DAGRunStatus, TaskStatus
 from taskflow.database.connection import AsyncSessionLocal
 from taskflow.database.models import DAGModel, DAGRunModel, TaskInstanceModel
+from taskflow.scheduler.cron_scheduler import CronScheduler
 from taskflow.scheduler.dependency_resolver import DependencyResolver
 from taskflow.scheduler.heartbeat_monitor import OrphanRecoveryMonitor
 from taskflow.scheduler.leader_election import LeaderElection
@@ -36,6 +37,7 @@ class SchedulerEngine:
         self.leader_election = LeaderElection()
         self.dependency_resolver = DependencyResolver(session_factory=self.session_factory)
         self.orphan_monitor = OrphanRecoveryMonitor(session_factory=self.session_factory)
+        self.cron_scheduler = CronScheduler(session_factory=self.session_factory)
 
         self._running = False
         self._last_orphan_sweep = 0.0
@@ -99,13 +101,19 @@ class SchedulerEngine:
         if not is_leader:
             return
 
-        # 1. Initialize PENDING runs
+        # 1. Trigger due Cron scheduled DAGs
+        try:
+            await self.cron_scheduler.evaluate_scheduled_dags()
+        except Exception as e:
+            print(f"[SchedulerEngine] Error evaluating cron schedules: {e}")
+
+        # 2. Initialize PENDING runs
         await self._initialize_pending_runs()
 
-        # 2. Reconcile RUNNING workflows
+        # 3. Reconcile RUNNING workflows
         await self._evaluate_active_runs()
 
-        # 3. Sweep dead worker orphans periodically
+        # 4. Sweep dead worker orphans periodically
         now = time.time()
         if now - self._last_orphan_sweep >= self.orphan_interval:
             await self.orphan_monitor.sweep_orphaned_tasks()
