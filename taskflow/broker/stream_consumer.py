@@ -97,15 +97,21 @@ class TaskStreamConsumer:
     async def get_pending_messages(self, count: int = 50) -> List[Dict[str, Any]]:
         """
         Fetches pending entries list (PEL) from consumer group.
+        Returns empty list if stream or consumer group has not been created yet.
         """
-        pending = await self.redis.xpending_range(
-            name=self.stream_name,
-            groupname=self.group_name,
-            min="-",
-            max="+",
-            count=count
-        )
-        return pending
+        try:
+            pending = await self.redis.xpending_range(
+                name=self.stream_name,
+                groupname=self.group_name,
+                min="-",
+                max="+",
+                count=count
+            )
+            return pending
+        except aioredis.ResponseError as e:
+            if "NOGROUP" in str(e) or "no such key" in str(e).lower():
+                return []
+            raise
 
     async def claim_message(
         self,

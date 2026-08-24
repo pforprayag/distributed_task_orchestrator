@@ -44,6 +44,9 @@ class OrphanRecoveryMonitor:
         min_idle_ms = int(min_idle_seconds * 1000)
 
         try:
+            # Ensure consumer group is initialized if stream exists
+            await self.consumer.init_consumer_group()
+
             # 1. Fetch pending messages
             pending_entries = await self.consumer.get_pending_messages(count=50)
             if not pending_entries:
